@@ -62,6 +62,39 @@ end
 
 local render
 
+-- Only build rows near the viewport. Leave space for skipped rows so the
+-- scrollbar covers the full list and keep the open password form mounted.
+local scrollRows = {}
+local function deviceList(key, items, count)
+    local offset = math.min(scrollRows[key] or 0, count)
+    scrollRows[key] = offset
+    local props = { key = key, flexGrow = 1, gap = 4 }
+    local stride = 45 + props.gap -- renderDeviceRow height plus spacing
+    props.onScroll = function(y)
+        local row = math.floor(tonumber(y) / (stride * 8)) * 8
+        if row ~= scrollRows[key] then scrollRows[key] = row; render() end
+    end
+    local base = 0
+    local function rows(group, selected)
+        local first = math.clamp(offset - base - 12, 0, #group)
+        local last = math.clamp(offset - base + 20, 0, #group)
+        base += #group
+        local i = 0
+        return function()
+            local skipTo = i < first and first or (i >= last and #group or i)
+            if selected and selected > i then skipTo = math.min(skipTo, selected - 1) end
+            if skipTo > i then
+                table.insert(items, ui.row({ height = (skipTo - i) * stride - props.gap }, {}))
+                i = skipTo
+            end
+            if i == #group then return end
+            i += 1
+            return i, group[i]
+        end
+    end
+    return props, rows
+end
+
 local function setHover(id, hState)
     local target = (hState == "true") and id or nil
     if hoveredId ~= target then hoveredId = target; if render then render() end end
@@ -101,7 +134,6 @@ local function smallBtn(glyph, variant, onClick)
 end
 
 render = function()
-    state = noctalia.state.get("network_state") or state
     local hs, net, dns, bt = state.hotspot or {}, state.net or {}, state.dns or {}, state.bluetooth or {}
     local hsActive = (hs.active == true) or (net.hotspotActive == true)
     local isConn = net.wifiConnected or net.ethernetConnected
@@ -114,6 +146,8 @@ render = function()
         or (net.wifiConnected and (connTitle .. connIp .. " • " .. tostring(net.signal or 0) .. "% • " .. (net.band ~= "" and net.band or "—") .. (hsActive and (" • Hotspot (" .. tostring(hs.clientCount or 0) .. ")") or ""))
         or (hsActive and (noctalia.tr("status.disconnected") .. " • Hotspot Active (" .. tostring(hs.clientCount or 0) .. ")") or (connTitle .. " • —")))
 
+    if activeLeftCard ~= "wifi" or not net.wifiEnabled then scrollRows.wifi = nil end
+    if activeRightCard ~= "bluetooth" or not bt.enabled then scrollRows.bluetooth = nil end
     local spinner = LOADER[(animFrame % #LOADER) + 1]
     local isCustomDns = (dns.activeProvider ~= nil and dns.activeProvider ~= "default")
     local dnsLabel = isCustomDns and (dns.current and dns.current.label or dns.activeProvider) or noctalia.tr("panel.system_default")
@@ -205,14 +239,19 @@ render = function()
             local networks = net.availableNetworks or {}
             local activeNet, savedNets, otherNets, seen = nil, {}, {}, {}
 
+            local selected
             for _, n in ipairs(networks) do
                 if n.active or (net.wifiConnected and net.ssid ~= "" and n.ssid == net.ssid) then
                     if not activeNet then activeNet = n end; seen[n.ssid] = true
                 elseif n.saved then
                     if n.signal > 0 and not seen[n.ssid] then table.insert(savedNets, n); seen[n.ssid] = true end
-                elseif not seen[n.ssid] then table.insert(otherNets, n); seen[n.ssid] = true end
+                elseif not seen[n.ssid] then
+                    table.insert(otherNets, n); seen[n.ssid] = true
+                    if n.ssid == selectedSsid then selected = #otherNets end
+                end
             end
 
+            local props, rows = deviceList("wifi", wifiList, #savedNets + #otherNets)
             if activeNet or net.wifiConnected then
                 local sName = activeNet and activeNet.ssid or net.ssid
                 local sGlyph = signalGlyph(activeNet and (activeNet.bars or activeNet.signal) or (net.bars or net.signal or 0))
@@ -237,7 +276,7 @@ render = function()
 
             if #savedNets > 0 then
                 table.insert(wifiList, ui.label({ text = noctalia.tr("panel.saved_networks"), fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }))
-                for _, n in ipairs(savedNets) do
+                for _, n in rows(savedNets) do
                     local k, isC = "saved-" .. n.ssid, (wifiConnectingSsid == n.ssid)
                     local extras = {}
                     if n.signal > 0 then table.insert(extras, ui.label({ text = tostring(n.signal) .. "%", fontSize = 11, color = "on_surface_variant" })) end
@@ -252,7 +291,7 @@ render = function()
 
             if #otherNets > 0 then
                 table.insert(wifiList, ui.label({ text = noctalia.tr("panel.available_networks"), fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }))
-                for _, n in ipairs(otherNets) do
+                for _, n in rows(otherNets, selected) do
                     local k, isSel = "avail-" .. n.ssid, (selectedSsid == n.ssid)
                     local extras = {}
                     if n.signal > 0 then table.insert(extras, ui.label({ text = tostring(n.signal) .. "%", fontSize = 11, color = "on_surface_variant" })) end
@@ -277,7 +316,7 @@ render = function()
             elseif not net.wifiConnected and not activeNet and #savedNets == 0 then
                 table.insert(wifiList, hintRow(net.refreshing and noctalia.tr("panel.scanning") or noctalia.tr("panel.no_networks"), net.refreshing and spinner or "info-circle"))
             end
-            leftCard = ui.column({ flexGrow = 1, fill = "surface_container/0.8", radius = 12, paddingV = 8, paddingH = 10, gap = 4 }, { leftHeader, ui.scroll({ flexGrow = 1, gap = 4 }, wifiList) })
+            leftCard = ui.column({ flexGrow = 1, fill = "surface_container/0.8", radius = 12, paddingV = 8, paddingH = 10, gap = 4 }, { leftHeader, ui.scroll(props, wifiList) })
         end
     else
         local cList = hs.clients or {}
@@ -344,6 +383,7 @@ render = function()
     local rightCard
     if activeRightCard == "bluetooth" then
         local btList = {}
+        local props, rows = deviceList("bluetooth", btList, #(bt.pairedDevices or {}) + #(bt.availableDevices or {}))
         local now = os.time()
         local activeReqs = getActivePairingRequests() or (bt and bt.pairingRequests) or {}
 
@@ -456,17 +496,17 @@ render = function()
 
             if #connP > 0 then
                 table.insert(btList, ui.label({ text = noctalia.tr("panel.connected_devices"), fontSize = 11, fontWeight = "bold", color = "primary" }))
-                for _, d in ipairs(connP) do table.insert(btList, renderBtDevice(d, true)) end
+                for _, d in rows(connP) do table.insert(btList, renderBtDevice(d, true)) end
             end
             if #otherP > 0 then
                 table.insert(btList, ui.label({ text = noctalia.tr("panel.paired_devices"), fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }))
-                for _, d in ipairs(otherP) do table.insert(btList, renderBtDevice(d, false)) end
+                for _, d in rows(otherP) do table.insert(btList, renderBtDevice(d, false)) end
             end
 
             local avail = bt.availableDevices or {}
             if #avail > 0 then
                 table.insert(btList, ui.label({ text = noctalia.tr("panel.available_devices"), fontSize = 11, fontWeight = "bold", color = "on_surface_variant" }))
-                for _, d in ipairs(avail) do
+                for _, d in rows(avail) do
                     local k = "bt-" .. (d.address or ""):gsub(":", "")
                     local dName = (d.name and d.name ~= "") and d.name or d.address or "Bluetooth Device"
                     local btns = { smallBtn("bluetooth-connected", "ghost", function() sendCommand("bluetooth", "pair", { address = d.address }) end) }
@@ -476,7 +516,7 @@ render = function()
                 table.insert(btList, hintRow(bt.scanning and noctalia.tr("panel.bt_scanning") or noctalia.tr("panel.no_bt_devices"), bt.scanning and spinner or "info-circle"))
             end
         end
-        rightCard = ui.column({ flexGrow = 1, fill = "surface_container/0.8", radius = 12, paddingV = 8, paddingH = 10, gap = 4 }, { rightHeader, ui.scroll({ flexGrow = 1, gap = 4 }, btList) })
+        rightCard = ui.column({ flexGrow = 1, fill = "surface_container/0.8", radius = 12, paddingV = 8, paddingH = 10, gap = 4 }, { rightHeader, ui.scroll(props, btList) })
     else
         local dnsList = {}
         local actId = dns.activeProvider or "default"
@@ -524,6 +564,7 @@ function onOpen(_context)
     state = noctalia.state.get("network_state") or state
     selectedSsid, passwordInput, showPassword, showWifiQr, showHsQr, hoveredId = nil, "", false, false, false, nil
     activeLeftCard, activeRightCard = "wifi", "bluetooth"
+    table.clear(scrollRows)
     local reqs = getActivePairingRequests()
     if reqs and #reqs > 0 then
         activeRightCard = "bluetooth"

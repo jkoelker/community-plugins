@@ -2,7 +2,8 @@
 -- bluetooth service & pairing agent
 local BT = {}
 local btctlOk = noctalia.commandExists("bluetoothctl")
-local refreshExpire = 0
+local refreshing = false
+local batched = require("./rows.luau")("bt_refresh_batch")
 local btPowerLock, discLock = 0, 0
 local autoConnectOnPower = true
 
@@ -112,31 +113,41 @@ echo "=AGENT="; cat /tmp/noctalia_bt_pairing.json 2>/dev/null || true
 ]]
 
 function BT.refresh(callback)
-    if not state.available or os.time() < refreshExpire then if callback then callback(state) end; return end
-    refreshExpire = os.time() + 4
+    if not state.available or refreshing then if callback then callback(state) end; return end
+    refreshing = true
     ensureAgent()
 
-    noctalia.runAsync(BATCH, function(res)
-        refreshExpire = 0
+    noctalia.runAsync(BATCH, batched(function(res, checkpoint)
         local out = (res and res.stdout) or ""
-        out = out:gsub("\27%[[%d;]*[a-zA-Z]", "")
-        out = out:gsub("\r", "")
+        if not out:find("\n=AGENT=", 1, true) then
+            refreshing = false
+            if callback then callback(state) end
+            return
+        end
+        -- Split at literal markers instead of matching across the whole device list.
+        local pos = 1
+        local function section(marker)
+            local first, last = out:find(marker, pos, true)
+            if not first then return "" end
+            local part = out:sub(pos, first - 1)
+            pos = last + 1
+            return part
+        end
+        local showSec = section("\n=PAIRED="):gsub("\27%[[%d;]*[a-zA-Z]", ""):gsub("\r", "")
+        local pairSec = section("\n=CONN=")
+        local connSec = section("\n=ALL=")
+        local allSec = section("\n=AGENT=")
+        local agentSec = out:sub(pos)
 
-        local showSec  = out:match("=SHOW=%s*\n?(.-)\n?=PAIRED=") or ""
-        local pairSec  = out:match("=PAIRED=%s*\n?(.-)\n?=CONN=") or out:match("=PAIRED=%s*\n?(.-)\n?=ALL=") or ""
-        local connSec  = out:match("=CONN=%s*\n?(.-)\n?=ALL=") or ""
-        local allSec   = out:match("=ALL=%s*\n?(.-)\n?=AGENT=") or ""
-        local agentSec = out:match("=AGENT=%s*\n?(.*)") or ""
-
-        if out:find("[Pp]owered:%s*[yY][eE][sS]") or out:find("[Pp]owerState:%s*[oO][nN]") then
+        if showSec:find("[Pp]owered:%s*[yY][eE][sS]") or showSec:find("[Pp]owerState:%s*[oO][nN]") then
             state.enabled = true
-        elseif out:find("[Pp]owered:%s*[nN][oO]") or out:find("[Pp]owerState:%s*[oO][fF][fF]") then
+        elseif showSec:find("[Pp]owered:%s*[nN][oO]") or showSec:find("[Pp]owerState:%s*[oO][fF][fF]") then
             if os.time() >= btPowerLock then state.enabled = false end
         end
 
-        if out:find("[Dd]iscoverable:%s*[yY][eE][sS]") then
+        if showSec:find("[Dd]iscoverable:%s*[yY][eE][sS]") then
             if os.time() >= discLock then state.discoverable = true end
-        elseif out:find("[Dd]iscoverable:%s*[nN][oO]") then
+        elseif showSec:find("[Dd]iscoverable:%s*[nN][oO]") then
             if os.time() >= discLock then state.discoverable = false end
         end
 
@@ -144,21 +155,31 @@ function BT.refresh(callback)
         if alias then state.alias = alias:match("^%s*(.-)%s*$") or state.alias end
 
         if not state.enabled then
+            refreshing = false
             state.pairedDevices, state.availableDevices, state.pairingRequests, state.connectedAddrs = {}, {}, {}, {}
             saveCache()
             if callback then callback(state) end
             return
         end
 
+        local function devices(section)
+            local nextLine = section:gmatch("[^\r\n]+")
+            return function()
+                local line = nextLine()
+                if not line then return end
+                checkpoint()
+                return (line:gsub("\27%[[%d;]*[a-zA-Z]", ""))
+            end
+        end
+
         local devConn = {}
-        for line in connSec:gmatch("[^\r\n]+") do
+        for line in devices(connSec) do
             local a = line:match("Device%s+([%x:]+)")
             if a then devConn[a:lower()] = true end
         end
-        state.connectedAddrs = devConn
 
         local nameMap = {}
-        for line in allSec:gmatch("[^\r\n]+") do
+        for line in devices(allSec) do
             local a, n = line:match("Device%s+([%x:]+)%s*(.*)")
             if a and a:find(":") then
                 n = (n and n:match("^%s*(.-)%s*$")) or ""
@@ -167,7 +188,7 @@ function BT.refresh(callback)
         end
 
         local paired, pairedMap = {}, {}
-        for line in pairSec:gmatch("[^\r\n]+") do
+        for line in devices(pairSec) do
             local a, n = line:match("Device%s+([%x:]+)%s*(.*)")
             if a and a:find(":") then
                 local la = a:lower()
@@ -192,7 +213,6 @@ function BT.refresh(callback)
             end
         end
         autoConnectOnPower = false
-        state.pairedDevices = paired
 
         -- grab pairing requests from agent
         local reqs = {}
@@ -210,11 +230,10 @@ function BT.refresh(callback)
                 table.insert(reqs, { address = a, name = n, passkey = pk, timestamp = ts, icon = btTypeGlyph(n) })
             end
         end
-        state.pairingRequests = reqs
 
         -- Available
         local avail = {}
-        for line in allSec:gmatch("[^\r\n]+") do
+        for line in devices(allSec) do
             local a, n = line:match("Device%s+([%x:]+)%s*(.*)")
             if a and a:find(":") then
                 local la = a:lower()
@@ -225,11 +244,16 @@ function BT.refresh(callback)
                 end
             end
         end
+        refreshing = false
+        if not state.enabled then return end
+        state.connectedAddrs = devConn
+        state.pairedDevices = paired
+        state.pairingRequests = reqs
         state.availableDevices = avail
         saveCache()
 
         if callback then callback(state) end
-    end, 4000)
+    end), 4000)
 end
 
 function BT.scan(callback)

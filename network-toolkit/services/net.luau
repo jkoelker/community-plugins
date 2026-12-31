@@ -3,7 +3,9 @@
 local Net = {}
 local nmcliOk = noctalia.commandExists("nmcli")
 local CACHE_FILE = "/tmp/noctalia_net_cache.json"
-local refreshing = false
+local batched = require("./rows.luau")("wifi_refresh_batch")
+local refreshing, pendingScan
+local wifiGeneration = 0
 local wifiPowerLock = 0
 local connectingSsid = nil
 local lastConnectedSsid = ""
@@ -53,21 +55,33 @@ echo "=D="; nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null
 echo "=A="; nmcli -t -f TYPE,STATE,DEVICE,NAME connection show --active 2>/dev/null
 echo "=S="; nmcli -t -f NAME,TYPE connection show 2>/dev/null
 echo "=I="; ip -4 addr show 2>/dev/null
-echo "=W="; nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY,FREQ device wifi list 2>/dev/null
-]]
+echo "=W="; nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY,FREQ device wifi list --rescan ]]
 
-function Net.refresh(callback)
+function Net.refresh(callback, scan)
+    if scan and refreshing == "auto" then pendingScan = callback; return end
     if not state.available or refreshing then if callback then callback(state) end; return end
-    refreshing, state.refreshing = true, true
+    refreshing, state.refreshing = scan and "yes" or "auto", true
+    local generation = wifiGeneration
+    if scan and callback then callback(state) end
 
-    noctalia.runAsync(BATCH, function(res)
-        refreshing, state.refreshing = false, false
+    local function finish()
+        refreshing, state.refreshing = nil, false
+        if callback then callback(state) end
+        if pendingScan then
+            local nextScan = pendingScan
+            pendingScan = nil
+            Net.scan(nextScan)
+        end
+    end
+
+    noctalia.runAsync(BATCH .. refreshing, batched(function(res, checkpoint)
         local out = res.stdout or ""
+        if not out:find("\n=W=", 1, true) then finish(); return end
         local devSec = out:match("=D=(.-)=A=") or ""
         local actSec = out:match("=A=(.-)=S=") or ""
         local savSec = out:match("=S=(.-)=I=") or ""
         local ipSec  = out:match("=I=(.-)=W=") or ""
-        local wifSec = out:match("=W=(.*)") or ""
+        local wifSec = res.exitCode == 0 and out:match("=W=(.*)") or ""
 
         local wifiConn, ethConn, hsAct = false, false, false
         local connSsid, wifiIf, ethIf = "", "", ""
@@ -115,6 +129,7 @@ function Net.refresh(callback)
 
         local savedMap = {}
         for line in savSec:gmatch("[^\r\n]+") do
+            checkpoint()
             local name, typ = line:match("^([^:]+):([^:]+)$")
             if name and (typ == "802-11-wireless" or typ == "wifi") and not isHsName(name) then
                 if name ~= connectingSsid then savedMap[name] = true end
@@ -122,7 +137,9 @@ function Net.refresh(callback)
         end
 
         local networks, seen = {}, {}
+        local signal, band = state.signal, state.band
         for line in wifSec:gmatch("[^\r\n]+") do
+            checkpoint()
             local _, ssid, sig, sec, freq = line:match("^([^:]*):([^:]*):([^:]*):([^:]*):(.*)$")
             if ssid and ssid ~= "" and not seen[ssid] and not isHsName(ssid) then
                 seen[ssid] = true
@@ -130,14 +147,15 @@ function Net.refresh(callback)
                 local sigN = tonumber(sig) or 0
                 if isAct then
                     local fNum = tonumber((freq or ""):match("(%d+)")) or 0
-                    state.band = (fNum >= 4900) and "5 GHz" or "2.4 GHz"
-                    if sigN > 0 then state.signal = sigN end
+                    band = (fNum >= 4900) and "5 GHz" or "2.4 GHz"
+                    if sigN > 0 then signal = sigN end
                 end
                 table.insert(networks, { ssid = ssid, signal = sigN, security = (sec ~= "--" and sec ~= "") and sec or "Open", active = isAct, saved = (savedMap[ssid] == true) })
             end
         end
 
-        if wifiConn and connSsid ~= "" and not seen[connSsid] then
+        if generation ~= wifiGeneration then finish(); return end
+        if #networks > 0 and wifiConn and connSsid ~= "" and not seen[connSsid] then
             table.insert(networks, 1, { ssid = connSsid, signal = state.signal > 0 and state.signal or 60, security = "WPA2", active = true, saved = true })
         end
 
@@ -146,15 +164,19 @@ function Net.refresh(callback)
         state.wifiConnected, state.ethernetConnected = wifiConn, ethConn
         state.hotspotActive, state.ssid, state.interface, state.ipAddress = hsAct, (wifiConn and connSsid or ""), activeIf, curIp
         if wifiConn and connSsid ~= "" then lastConnectedSsid = connSsid end
-        if #networks > 0 then state.availableNetworks = networks end
+        if res.exitCode == 0 then
+            state.availableNetworks, state.signal, state.band = networks, signal, band
+        end
         saveCache()
-        if callback then callback(state) end
-    end, 5000)
+        finish()
+    end), scan and 15000 or 5000)
 end
 
-function Net.scan(callback) Net.refresh(callback) end
+function Net.scan(callback) Net.refresh(callback, true) end
 
 function Net.toggleWifi(enable, callback)
+    wifiGeneration += 1
+    pendingScan = nil
     wifiPowerLock = os.time() + 3
     state.wifiEnabled = enable
     if not enable then state.wifiConnected, state.ssid, state.ipAddress, state.signal, state.availableNetworks = false, "", "", 0, {} end

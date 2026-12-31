@@ -1,6 +1,6 @@
 id = "autumn/network-toolkit"
 name = "Network Toolkit"
-version = "0.1.1"
+version = "0.1.2"
 plugin_api = 43
 author = "Autumn"
 license = "MIT"
